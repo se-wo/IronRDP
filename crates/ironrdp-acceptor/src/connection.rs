@@ -803,8 +803,11 @@ impl Acceptor {
     }
 
     /// Whether a Client Auto-Reconnect Packet in Client Info (MS-RDPBCGR [2.2.4.3] Client Auto-Reconnect Packet
-    /// (ARC_CS_PRIVATE_PACKET)) is taken as an auto-reconnect attempt, which defers the credential check to the server's
-    /// cookie check.
+    /// (ARC_CS_PRIVATE_PACKET)) is taken as an auto-reconnect attempt.
+    /// An attempt skips [`ConnectionSetupHandler::handle_credentials`](crate::ConnectionSetupHandler::handle_credentials)
+    /// and leaves the received credentials to the server's cookie check; see [`Self::received_credentials`].
+    /// It doesn't bypass [`Self::set_credential_list`], which checks the Client Info credentials as it does for a client
+    /// without a cookie.
     /// A server that holds no cookie turns this off, so such a packet is ignored and the Client Info credentials are
     /// checked as for any login, which is what MS-RDPBCGR [3.3.5.3.11] Processing Client Info PDU asks for when logon
     /// with the cookie fails.
@@ -858,12 +861,11 @@ impl Acceptor {
     ///
     /// Pass `Some(flags)` to send a Server MultiTransportChannelData block
     /// with these flags during Basic Settings Exchange, and, once licensing
-    /// completes, an Initiate Multitransport Request for reliable UDP
-    /// (`TRANSPORT_TYPE_UDP_FECR`) if `flags` includes it and the client's
-    /// own Client MultiTransportChannelData reciprocated. Lossy UDP
-    /// (`TRANSPORT_TYPE_UDP_FECL`) is accepted in `flags` for advertisement
-    /// purposes but this acceptor never requests it; only the reliable
-    /// transport is implemented. Include `SOFT_SYNC_TCP_TO_UDP` to also
+    /// completes, an Initiate Multitransport Request for the transport
+    /// [`set_multitransport_requested_protocol()`](Self::set_multitransport_requested_protocol)
+    /// selects (reliable UDP, `TRANSPORT_TYPE_UDP_FECR`, by default) if both
+    /// `flags` and the client's own Client MultiTransportChannelData include
+    /// it. Include `SOFT_SYNC_TCP_TO_UDP` to also
     /// support switching dynamic virtual channels from TCP to UDP after the
     /// sideband transport is up; see
     /// [`multitransport_soft_sync_negotiated()`](Self::multitransport_soft_sync_negotiated).
