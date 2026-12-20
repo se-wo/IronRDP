@@ -88,6 +88,26 @@ async fn establish_loopback_pair_on(bind_addr: &str) -> (UdpTransport, UdpTransp
     (client_transport, server_transport)
 }
 
+/// Receive one datagram without letting the paused clock move.
+///
+/// A paused clock jumps to the next timer whenever every task waits, even while a datagram is still in flight.
+/// macOS delivers loopback datagrams asynchronously, so awaiting the socket would let a client timer fire before the datagram it sent earlier arrives.
+/// Polling and yielding keeps the runtime busy, which holds the clock still.
+/// Returns `None` when nothing arrives within `limit` of real time.
+async fn recv_on_frozen_clock(socket: &UdpSocket, buf: &mut [u8], limit: Duration) -> Option<usize> {
+    let deadline = std::time::Instant::now() + limit;
+    loop {
+        match socket.try_recv_from(buf) {
+            Ok((n, _)) => return Some(n),
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock, "{error}"),
+        }
+        if std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
 struct Acknowledged {
     client: tokio::task::JoinHandle<Result<UdpTransport, ironrdp_rdpeudp_tokio::UdpTransportError>>,
     socket: UdpSocket,
@@ -132,10 +152,9 @@ async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout
     // Freeze the runtime so a slow builder cannot create an artificial gap.
     time::pause();
     socket.send_to(&reply.contents, peer).await.unwrap();
-    let (n, _) = time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+    let n = recv_on_frozen_clock(&socket, &mut buf, Duration::from_secs(1))
         .await
-        .expect("client ACK")
-        .unwrap();
+        .expect("client ACK");
     let ack_at = Instant::now();
     let ack: V1Datagram = decode(&buf[..n]).unwrap();
     assert!(ack.header.flags.contains(V1Flags::ACK));
@@ -150,7 +169,11 @@ async fn receive_client_ack(offer: UdpVersion, selected: UdpVersion, tls_timeout
     }
 }
 
-async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
+/// Measure how far the paused clock must advance past the ACK before the first data arrives.
+///
+/// The clock advances one millisecond at a time, each time after the client had `settle` of real time to send.
+/// Advancing only then keeps a datagram sent at one reading from being counted at a later one.
+async fn first_data_gap(offer: UdpVersion, selected: UdpVersion, settle: Duration) -> Duration {
     use ironrdp_rdpeudp::Event;
     use tokio::time;
 
@@ -162,10 +185,16 @@ async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
     } = receive_client_ack(offer, selected, Duration::from_secs(3)).await;
     let mut buf = [0u8; 2048];
     let now = MonotonicInstant::from_millis(0);
-    let (n, _) = time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf))
-        .await
-        .expect("initial Source packet before the first retransmission timeout")
-        .unwrap();
+    let n = loop {
+        if let Some(n) = recv_on_frozen_clock(&socket, &mut buf, settle).await {
+            break n;
+        }
+        assert!(
+            ack_at.elapsed() < Duration::from_millis(200),
+            "no initial Source packet before the first retransmission timeout"
+        );
+        time::advance(Duration::from_millis(1)).await;
+    };
     let gap = ack_at.elapsed();
     client.abort();
     server.handle_datagram(&mut buf[..n], now).unwrap();
@@ -181,7 +210,8 @@ async fn first_data_gap(offer: UdpVersion, selected: UdpVersion) -> Duration {
 #[case::negotiated_down(UdpVersion::V3)]
 #[tokio::test]
 async fn v2_separates_first_data_from_the_handshake_ack(#[case] offer: UdpVersion) {
-    let gap = first_data_gap(offer, UdpVersion::V2).await;
+    // The client builds and sends its first data in well under this when it does not wait for a timer.
+    let gap = first_data_gap(offer, UdpVersion::V2, Duration::from_millis(50)).await;
     assert!(gap >= Duration::from_millis(8), "first data followed ACK by {gap:?}");
 }
 
@@ -191,7 +221,8 @@ async fn v2_separates_first_data_from_the_handshake_ack(#[case] offer: UdpVersio
 #[case::v3(UdpVersion::V3)]
 #[tokio::test]
 async fn other_versions_send_first_data_immediately(#[case] version: UdpVersion) {
-    let gap = first_data_gap(version, version).await;
+    // A slow runner may take long to build the TLS client, which must not count as a delay.
+    let gap = first_data_gap(version, version, Duration::from_secs(3)).await;
     assert!(gap.is_zero(), "unexpected delay of {gap:?}");
 }
 
